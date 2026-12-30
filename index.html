@@ -1,0 +1,489 @@
+"""
+3D Sparkling Flower Bouquet - Live OpenGL Renderer & MP4 Exporter
+==================================================================
+Recreates the reference crystal-sparkle rose bouquet in true 3D using
+PyOpenGL + GLFW with custom GLSL shaders, velvety depth occlusion,
+structured rhinestone-beaded rose petals, pleated V-flap wrapping paper,
+gold ribbon bow with swallowtail ends, filigree leaves, baby's breath
+sprigs, crystalline snowflakes, 4-point starburst glints, and a glowing
+3D spiral-to-heart light trail.
+
+Features:
+  - Opens a LIVE large vertical window immediately on Run.
+  - Drag with left mouse button to rotate 3D; scroll to zoom.
+  - Press [R] to replay the assembly animation; [ESC] to close.
+  - Automatically exports a crisp 15-second 'bouquet_3d.mp4' alongside
+    the script during the first animation cycle without interrupting live display.
+
+Dependencies:
+  pip install numpy PyOpenGL glfw imageio imageio-ffmpeg
+
+Run:
+  python miraa.py
+"""
+
+import os
+import sys
+import math
+import time
+import ctypes
+import numpy as np
+import glfw
+from OpenGL.GL import *
+import imageio
+
+
+# =============================================================================
+# Configuration & Palette
+# =============================================================================
+FPS = 30
+RECORD_DURATION_SEC = 15.0
+TOTAL_RECORD_FRAMES = int(FPS * RECORD_DURATION_SEC)
+REVEAL_DURATION_SEC = 9.5
+OUTPUT_FILENAME = "bouquet_3d.mp4"
+
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
+RNG = np.random.default_rng(2026)
+
+# Burgundy / wine roses & buds
+COL_BURG_VELVET = np.array([0.11, 0.014, 0.035], dtype=np.float32)
+COL_BURG_DARK   = np.array([0.46, 0.08, 0.17], dtype=np.float32)
+COL_BURG_MID    = np.array([0.78, 0.24, 0.36], dtype=np.float32)
+COL_BURG_BRIGHT = np.array([0.96, 0.52, 0.62], dtype=np.float32)
+COL_BURG_RIM    = np.array([1.00, 0.90, 0.93], dtype=np.float32)
+
+# Champagne / ivory roses
+COL_CHAMP_VELVET = np.array([0.11, 0.08, 0.05], dtype=np.float32)
+COL_CHAMP_DARK   = np.array([0.52, 0.41, 0.30], dtype=np.float32)
+COL_CHAMP_MID    = np.array([0.84, 0.75, 0.64], dtype=np.float32)
+COL_CHAMP_BRIGHT = np.array([0.98, 0.93, 0.85], dtype=np.float32)
+COL_CHAMP_RIM    = np.array([1.00, 0.99, 0.96], dtype=np.float32)
+
+# Pleated bouquet wrap
+COL_WRAP_VELVET = np.array([0.075, 0.010, 0.024], dtype=np.float32)
+COL_WRAP_DARK   = np.array([0.36, 0.045, 0.11], dtype=np.float32)
+COL_WRAP_MID    = np.array([0.74, 0.18, 0.30], dtype=np.float32)
+COL_WRAP_RIM    = np.array([1.00, 0.78, 0.84], dtype=np.float32)
+
+# Ribbon, leaves, baby's breath, heart trail & snowflakes
+COL_GOLD_DEEP   = np.array([0.62, 0.44, 0.24], dtype=np.float32)
+COL_GOLD_WARM   = np.array([0.98, 0.77, 0.50], dtype=np.float32)
+COL_GOLD_BRIGHT = np.array([1.00, 0.91, 0.74], dtype=np.float32)
+COL_PEARL_WHITE = np.array([1.00, 0.97, 0.92], dtype=np.float32)
+COL_LEAF_VELVET = np.array([0.07, 0.05, 0.02], dtype=np.float32)
+COL_SNOW_WHITE  = np.array([1.00, 0.96, 0.90], dtype=np.float32)
+COL_TRAIL_PEACH = np.array([1.00, 0.74, 0.52], dtype=np.float32)
+
+
+# =============================================================================
+# Math & Matrix Helpers
+# =============================================================================
+def smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0 + 1e-8), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def mix(a, b, t):
+    return a * (1.0 - t) + b * t
+
+
+def rotation_basis(direction):
+    """Orthonormal 3x3 basis whose +Y axis points along `direction`."""
+    y = np.asarray(direction, dtype=np.float32)
+    y = y / (np.linalg.norm(y) + 1e-8)
+    ref = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    if abs(float(np.dot(y, ref))) > 0.94:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    x = np.cross(ref, y)
+    x = x / (np.linalg.norm(x) + 1e-8)
+    z = np.cross(x, y)
+    return np.stack([x, y, z], axis=1).astype(np.float32)
+
+
+def mat4_perspective(fovy_deg, aspect, znear, zfar):
+    f = 1.0 / math.tan(math.radians(fovy_deg) * 0.5)
+    m = np.zeros((4, 4), dtype=np.float32)
+    m[0, 0] = f / max(aspect, 1e-5)
+    m[1, 1] = f
+    m[2, 2] = (zfar + znear) / (znear - zfar)
+    m[2, 3] = (2.0 * zfar * znear) / (znear - zfar)
+    m[3, 2] = -1.0
+    return m
+
+
+def mat4_look_at(eye, target, up=(0.0, 1.0, 0.0)):
+    eye = np.asarray(eye, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32)
+    up = np.asarray(up, dtype=np.float32)
+    f = target - eye
+    f = f / (np.linalg.norm(f) + 1e-8)
+    s = np.cross(f, up)
+    s = s / (np.linalg.norm(s) + 1e-8)
+    u = np.cross(s, f)
+    m = np.eye(4, dtype=np.float32)
+    m[0, :3] = s
+    m[1, :3] = u
+    m[2, :3] = -f
+    m[0, 3] = -float(np.dot(s, eye))
+    m[1, 3] = -float(np.dot(u, eye))
+    m[2, 3] = float(np.dot(f, eye))
+    return m
+
+
+def mat4_rot_y(angle_rad):
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    m = np.eye(4, dtype=np.float32)
+    m[0, 0] = c
+    m[0, 2] = s
+    m[2, 0] = -s
+    m[2, 2] = c
+    return m
+
+
+def mat4_rot_x(angle_rad):
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    m = np.eye(4, dtype=np.float32)
+    m[1, 1] = c
+    m[1, 2] = -s
+    m[2, 1] = s
+    m[2, 2] = c
+    return m
+
+
+def catmull_rom_chain(ctrl_pts, samples_per_seg=48):
+    """Evaluates a smooth 3D Catmull-Rom spline passing through all ctrl_pts."""
+    pts = np.asarray(ctrl_pts, dtype=np.float32)
+    p_start = pts[0] + (pts[0] - pts[1])
+    p_end = pts[-1] + (pts[-1] - pts[-2])
+    ext = np.vstack([p_start, pts, p_end])
+
+    out = []
+    n_seg = len(pts) - 1
+    for i in range(n_seg):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        t = np.linspace(0.0, 1.0, samples_per_seg, endpoint=(i == n_seg - 1), dtype=np.float32)[:, None]
+        t2 = t * t
+        t3 = t2 * t
+        seg = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+        out.append(seg)
+    return np.vstack(out).astype(np.float32)
+
+
+# =============================================================================
+# Geometry Collectors (Particles + Velvet Occlusion Mesh)
+# =============================================================================
+class SceneBuilder:
+    def __init__(self):
+        self.p_pos = []
+        self.p_col = []
+        self.p_size = []
+        self.p_order = []
+        self.p_phase = []
+        self.p_type = []
+        self.p_trail = []
+
+        self.m_pos = []
+        self.m_col = []
+        self.m_order = []
+
+    def add_points(self, pos, col, size, order, ptype=0.0, phase=None, trail=-1.0):
+        pos = np.asarray(pos, dtype=np.float32).reshape(-1, 3)
+        n = pos.shape[0]
+        if n == 0:
+            return
+
+        col = np.asarray(col, dtype=np.float32)
+        if col.ndim == 1:
+            col = np.broadcast_to(col.reshape(1, 3), (n, 3)).copy()
+        else:
+            col = col.reshape(-1, 3)
+
+        def _expand_1d(val):
+            arr = np.asarray(val, dtype=np.float32)
+            if arr.ndim == 0:
+                return np.full(n, float(arr), dtype=np.float32)
+            return arr.reshape(-1).astype(np.float32)
+
+        size_a = _expand_1d(size)
+        order_a = _expand_1d(order)
+        type_a = _expand_1d(ptype)
+        trail_a = _expand_1d(trail)
+        if phase is None:
+            phase_a = RNG.uniform(0.0, 2.0 * math.pi, n).astype(np.float32)
+        else:
+            phase_a = _expand_1d(phase)
+
+        self.p_pos.append(pos)
+        self.p_col.append(col)
+        self.p_size.append(size_a)
+        self.p_order.append(order_a)
+        self.p_phase.append(phase_a)
+        self.p_type.append(type_a)
+        self.p_trail.append(trail_a)
+
+    def add_velvet_grid(self, grid_xyz, col_rgb, order_grid):
+        g = np.asarray(grid_xyz, dtype=np.float32)
+        h, w, _ = g.shape
+        if h < 2 or w < 2:
+            return
+
+        p00 = g[:-1, :-1]
+        p10 = g[1:, :-1]
+        p11 = g[1:, 1:]
+        p01 = g[:-1, 1:]
+        tris = np.stack([p00, p10, p11, p00, p11, p01], axis=2).reshape(-1, 3)
+
+        c = np.asarray(col_rgb, dtype=np.float32)
+        if c.ndim == 1:
+            t_col = np.broadcast_to(c.reshape(1, 3), (tris.shape[0], 3)).copy()
+        else:
+            c00 = c[:-1, :-1]
+            c10 = c[1:, :-1]
+            c11 = c[1:, 1:]
+            c01 = c[:-1, 1:]
+            t_col = np.stack([c00, c10, c11, c00, c11, c01], axis=2).reshape(-1, 3)
+
+        o = np.asarray(order_grid, dtype=np.float32)
+        if o.ndim == 0:
+            t_ord = np.full(tris.shape[0], float(o), dtype=np.float32)
+        else:
+            o00 = o[:-1, :-1]
+            o10 = o[1:, :-1]
+            o11 = o[1:, 1:]
+            o01 = o[:-1, 1:]
+            t_ord = np.stack([o00, o10, o11, o00, o11, o01], axis=2).reshape(-1)
+
+        self.m_pos.append(tris.astype(np.float32))
+        self.m_col.append(t_col.astype(np.float32))
+        self.m_order.append(t_ord.astype(np.float32))
+
+    def build_buffers(self):
+        pos = np.concatenate(self.p_pos, axis=0)
+        col = np.concatenate(self.p_col, axis=0)
+        sz  = np.concatenate(self.p_size, axis=0)[:, None]
+        ord_ = np.concatenate(self.p_order, axis=0)[:, None]
+        phs = np.concatenate(self.p_phase, axis=0)[:, None]
+        typ = np.concatenate(self.p_type, axis=0)[:, None]
+        trl = np.concatenate(self.p_trail, axis=0)[:, None]
+        particles = np.ascontiguousarray(np.hstack([pos, col, sz, ord_, phs, typ, trl]), dtype=np.float32)
+
+        mpos = np.concatenate(self.m_pos, axis=0)
+        mcol = np.concatenate(self.m_col, axis=0)
+        mord = np.concatenate(self.m_order, axis=0)[:, None]
+        mesh = np.ascontiguousarray(np.hstack([mpos, mcol, mord]), dtype=np.float32)
+
+        return particles, mesh
+
+
+# =============================================================================
+# 1. Sculpted Pleated Wrapping Paper
+# =============================================================================
+def add_bouquet_wrap(sc):
+    y_waist = -2.12
+
+    # Lower pleated skirt cone
+    nt_sk, ns_sk = 64, 34
+    ang = np.linspace(0.0, 2.0 * math.pi, nt_sk, endpoint=False)[:, None]
+    s = np.linspace(0.0, 1.0, ns_sk)[None, :]
+
+    hem_drop = -4.88 + 0.34 * (np.sin(ang) ** 2) + 0.04 * np.cos(ang * 12.0)
+    y_sk = mix(hem_drop, y_waist, s)
+    r_base = mix(1.06, 0.34, s ** 0.72)
+    pleat = 0.055 * np.sin(ang * 16.0) * (1.0 - 0.65 * s)
+    r_sk = r_base + pleat
+
+    x_sk, y_sk, z_sk = np.broadcast_arrays(
+        r_sk * np.sin(ang),
+        y_sk,
+        r_sk * np.cos(ang) * 0.78,
+    )
+    skirt_pts = np.stack([x_sk, y_sk, z_sk], axis=-1)
+
+    skirt_velvet = np.stack([x_sk * 0.96, y_sk, z_sk * 0.96], axis=-1)
+    sk_ord = np.broadcast_to(0.02 + 0.24 * s, (nt_sk, ns_sk))
+    sk_vcol = mix(COL_WRAP_VELVET * 0.85, COL_WRAP_VELVET * 1.45, np.broadcast_to(s, (nt_sk, ns_sk))[..., None])
+    sc.add_velvet_grid(skirt_velvet, sk_vcol, sk_ord)
+
+    pleat_lit = np.broadcast_to(0.5 + 0.5 * np.sin(ang * 16.0), (nt_sk, ns_sk)).reshape(-1, 1)
+    s_flat = np.broadcast_to(s, (nt_sk, ns_sk)).reshape(-1, 1)
+    edge_bot = smoothstep(0.08, 0.0, s_flat)
+    col_sk = mix(COL_WRAP_DARK, COL_WRAP_MID, np.clip(0.28 + 0.55 * pleat_lit + 0.18 * (1.0 - s_flat), 0.0, 1.0))
+    col_sk = mix(col_sk, COL_WRAP_RIM, edge_bot * 0.82)
+    sz_sk = 2.6 + 1.8 * edge_bot.squeeze() + 0.8 * pleat_lit.squeeze()
+    sc.add_points(skirt_pts.reshape(-1, 3), col_sk, sz_sk, sk_ord.reshape(-1), ptype=0.0)
+
+    hem_ang = np.linspace(0.0, 2.0 * math.pi, 180, endpoint=False)
+    hem_y = -4.88 + 0.34 * (np.sin(hem_ang) ** 2) + 0.04 * np.cos(hem_ang * 12.0)
+    hem_r = 1.06 + 0.055 * np.sin(hem_ang * 16.0)
+    hem_pts = np.stack([hem_r * np.sin(hem_ang), hem_y, hem_r * np.cos(hem_ang) * 0.78], axis=-1)
+    sc.add_points(hem_pts, COL_WRAP_RIM, 3.8, 0.03, ptype=0.0)
+
+    # Rear Fan Collar
+    nt_b, ns_b = 58, 30
+    u_b = np.linspace(-1.0, 1.0, nt_b)[:, None]
+    s_b = np.linspace(0.0, 1.0, ns_b)[None, :]
+    fan_ang = u_b * 1.48
+    r_b = mix(0.36, 2.68, s_b ** 0.86) + 0.06 * np.sin(u_b * 26.0) * s_b
+    y_b = mix(y_waist, 0.92 - 0.18 * (u_b ** 2), s_b)
+    x_b, y_b, z_b = np.broadcast_arrays(
+        r_b * np.sin(fan_ang),
+        y_b,
+        -np.abs(r_b * np.cos(fan_ang) * 0.42) - 0.12 - 0.32 * s_b,
+    )
+    back_pts = np.stack([x_b, y_b, z_b], axis=-1)
+    back_vel = np.stack([x_b * 0.99, y_b, z_b - 0.06], axis=-1)
+    ord_b = np.broadcast_to(0.14 + 0.16 * s_b, (nt_b, ns_b))
+    sc.add_velvet_grid(back_vel, COL_WRAP_VELVET * 0.95, ord_b)
+
+    stripe_b = np.broadcast_to(0.5 + 0.5 * np.sin(u_b * 36.0), (nt_b, ns_b)).reshape(-1, 1)
+    s_b_f = np.broadcast_to(s_b, (nt_b, ns_b)).reshape(-1, 1)
+    rim_b = smoothstep(0.88, 1.0, s_b_f)
+    col_b = mix(COL_WRAP_DARK * 0.9, COL_WRAP_MID, 0.35 + 0.5 * stripe_b)
+    col_b = mix(col_b, COL_WRAP_RIM, rim_b * 0.85)
+    sc.add_points(back_pts.reshape(-1, 3), col_b, 2.5 + 2.0 * rim_b.squeeze(), ord_b.reshape(-1), ptype=0.0)
+
+    # Two Overlapping Front Diagonal V-Flaps
+    for side, z_bias in ((-1.0, 0.08), (1.0, 0.0)):
+        nu_f, ns_f = 54, 34
+        u = np.linspace(0.0, 1.0, nu_f)[:, None]
+        s = np.linspace(0.0, 1.0, ns_f)[None, :]
+
+        top_x = side * mix(2.74, -0.35, u)
+        top_y = mix(0.68 if side < 0 else 0.78, -0.82, u ** 1.15)
+        bot_x = side * mix(0.36, -0.18, u)
+        bot_y = y_waist + 0.02
+
+        x_f = mix(bot_x, top_x, s)
+        y_f = mix(bot_y, top_y, s) + 0.05 * np.sin(u * 22.0) * s
+        bow_curve = 0.52 + 0.55 * (1.0 - (u - 0.55) ** 2 * 1.8)
+        z_f = bow_curve * mix(0.62, 0.96, s) + z_bias - 0.55 * ((1.0 - u) ** 1.8) * s
+        z_f += 0.03 * np.sin(u * 30.0) * s
+
+        x_f, y_f, z_f = np.broadcast_arrays(x_f, y_f, z_f)
+        flap_pts = np.stack([x_f, y_f, z_f], axis=-1)
+        flap_vel = np.stack([x_f * 0.985, y_f, z_f - 0.045], axis=-1)
+        ord_f = np.broadcast_to(0.18 + 0.14 * s, (nu_f, ns_f))
+        sc.add_velvet_grid(flap_vel, COL_WRAP_VELVET * (1.15 if side < 0 else 1.0), ord_f)
+
+        u_fl = np.broadcast_to(u, (nu_f, ns_f)).reshape(-1, 1)
+        s_fl = np.broadcast_to(s, (nu_f, ns_f)).reshape(-1, 1)
+        pleat_f = 0.5 + 0.5 * np.sin(u_fl * 42.0)
+        rim_top = smoothstep(0.90, 1.0, s_fl)
+        rim_inner = smoothstep(0.92, 1.0, u_fl)
+        rim_outer = smoothstep(0.06, 0.0, u_fl)
+        rim_all = np.clip(rim_top + rim_inner * 0.9 + rim_outer * 0.85, 0.0, 1.0)
+
+        col_f = mix(COL_WRAP_DARK, COL_WRAP_MID, np.clip(0.25 + 0.58 * pleat_f + 0.15 * s_fl, 0.0, 1.0))
+        col_f = mix(col_f, COL_WRAP_RIM, rim_all * 0.92)
+        sz_f = 2.6 + 2.2 * rim_all.squeeze() + 0.7 * pleat_f.squeeze()
+        sc.add_points(flap_pts.reshape(-1, 3), col_f, sz_f, ord_f.reshape(-1), ptype=0.0)
+
+        sc.add_points(flap_pts[:, -1, :], COL_BURG_RIM, 4.1, 0.31, ptype=0.0)
+        sc.add_points(flap_pts[-1, :, :], COL_WRAP_RIM, 3.6, 0.28, ptype=0.0)
+        sc.add_points(flap_pts[0, :, :], COL_WRAP_RIM, 3.8, 0.28, ptype=0.0)
+
+
+# =============================================================================
+# 2. Couture Champagne-Gold Ribbon Bow & Swallowtail Ribbons
+# =============================================================================
+def add_ribbon_bow(sc):
+    y_c = -2.12
+    z_f = 0.58
+    ord_base = 0.29
+
+    t_band = np.linspace(-math.pi * 0.65, math.pi * 0.65, 90)[:, None]
+    y_band = np.linspace(-0.14, 0.14, 7)[None, :]
+    bx, by, bz = np.broadcast_arrays(
+        0.44 * np.sin(t_band),
+        y_c + y_band,
+        0.42 * np.cos(t_band) + 0.16,
+    )
+    sc.add_points(np.stack([bx, by, bz], axis=-1).reshape(-1, 3), COL_GOLD_BRIGHT, 3.2, ord_base, ptype=0.0)
+
+    u_k = np.linspace(-1.0, 1.0, 18)[:, None]
+    v_k = np.linspace(-1.0, 1.0, 14)[None, :]
+    kx, ky, kz = np.broadcast_arrays(
+        0.21 * u_k,
+        y_c + 0.16 * v_k * (1.0 - 0.16 * u_k * u_k),
+        z_f + 0.18 * np.cos(u_k * 1.15) * np.cos(v_k * 0.75) + 0.05,
+    )
+    sc.add_points(np.stack([kx, ky, kz], axis=-1).reshape(-1, 3), COL_PEARL_WHITE, 4.2, ord_base + 0.02, ptype=0.0)
+    sc.add_points(np.array([[0.0, y_c, z_f + 0.28]]), COL_GOLD_WARM, 28.0, ord_base + 0.03, ptype=1.0)
+    sc.add_points(np.array([[0.0, y_c, z_f + 0.30]]), COL_PEARL_WHITE, 20.0, ord_base + 0.04, ptype=2.0)
+
+    loop_configs = [
+        (1.42, 0.56, 0.26, 0.36, 0.10, 0.02),
+        (1.18, 0.28, 0.20, 0.26, -0.22, 0.04),
+    ]
+    for side in (-1.0, 1.0):
+        for xr, ya, wd, zb, yt, oo in loop_configs:
+            u = np.linspace(0.0, math.pi, 72)[:, None]
+            v = np.linspace(-1.0, 1.0, 11)[None, :]
+            su = np.sin(u)
+            lx = side * (0.14 + xr * (su ** 0.78))
+            ly = y_c + ya * np.sin(u * 2.0) * 0.58 + yt * su + v * wd * (0.45 + 0.75 * su)
+            lz = z_f + zb * su + 0.12 * np.cos(v * 1.4) * su + 0.05
+            lx, ly, lz = np.broadcast_arrays(lx, ly, lz)
+            pts = np.stack([lx, ly, lz], axis=-1).reshape(-1, 3)
+
+            edge = np.broadcast_to(smoothstep(0.68, 1.0, np.abs(v)), lx.shape).reshape(-1, 1)
+            col = mix(COL_GOLD_WARM, COL_PEARL_WHITE, edge * 0.85)
+            sz = 2.6 + 2.1 * edge.squeeze()
+            sc.add_points(pts, col, sz, ord_base + oo, ptype=0.0)
+
+            sc.add_points(pts.reshape(72, 11, 3)[:, 0, :], COL_PEARL_WHITE, 4.0, ord_base + oo, ptype=0.0)
+            sc.add_points(pts.reshape(72, 11, 3)[:, -1, :], COL_PEARL_WHITE, 4.0, ord_base + oo, ptype=0.0)
+
+    def _build_tail(ctrl_pts, width_start, width_end, ord_start):
+        center = catmull_rom_chain(ctrl_pts, samples_per_seg=34)
+        n = center.shape[0]
+        tang = np.zeros_like(center)
+        tang[1:-1] = center[2:] - center[:-2]
+        tang[0] = center[1] - center[0]
+        tang[-1] = center[-1] - center[-2]
+        tang /= (np.linalg.norm(tang, axis=1, keepdims=True) + 1e-8)
+
+        fwd = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        side_vec = np.cross(tang, fwd)
+        side_vec /= (np.linalg.norm(side_vec, axis=1, keepdims=True) + 1e-8)
+
+        u = np.linspace(0.0, 1.0, n)[:, None]
+        v = np.linspace(-1.0, 1.0, 12)[None, :]
+        width = mix(width_start, width_end, u ** 0.7)
+
+        pts_grid = (
+            center[:, None, :]
+            + side_vec[:, None, :] * (v[..., None] * width[..., None])
+            + tang[:, None, :] * (-(1.0 - np.abs(v[..., None])) * 0.28 * smoothstep(0.84, 1.0, u[..., None]))
+        )
+        edge = np.broadcast_to(smoothstep(0.68, 1.0, np.abs(v)), (n, 12)).reshape(-1, 1)
+        end_rim = np.broadcast_to(smoothstep(0.92, 1.0, u), (n, 12)).reshape(-1, 1)
+        rim = np.clip(edge + end_rim * 0.8, 0.0, 1.0)
+        col = mix(COL_GOLD_WARM, COL_PEARL_WHITE, rim * 0.85)
+        ord_a = np.broadcast_to(ord_start + 0.09 * u, (n, 12)).reshape(-1)
+        sc.add_points(pts_grid.reshape(-1, 3), col, 2.7 + 2.0 * rim.squeeze(), ord_a, ptype=0.0)
+        sc.add_points(pts_grid[:, 0, :], COL_PEARL_WHITE, 3.8, ord_start + 0.03, ptype=0.0)
+        sc.add_points(pts_grid[:, -1, :], COL_PEARL_WHITE, 3.8, ord_start + 0.03, ptype=0.0)
+
+    _build_tail(
+        [
+            [-0.10, y_c - 0.08, z_f + 0.14],
+            [-0.68, y_c - 0.62, z_f + 0.34],
+            [-1.32, y_c - 1.48, z_f + 0.36],
+            [-1.42, y_c - 2.15, z_f + 0.22],
+            [-1.08, y_c - 2.42, z_f + 0.10],
+        ],
+        0.13, 0.22, ord_base + 0.03,
+    )
+    _build_tail(
+        [
+            [0.10, y_c - 0.08, z_f + 0.12],
+            [0.65, y_c - 0.58, z_f + 0.30],
+            [0.98, y_c - 1.18, z_f + 0.22],
+            [0.72, y_c - 1.72, z_f + 0.06],
+            [0.42, y_c - 1.98, z_f - 0.08],
